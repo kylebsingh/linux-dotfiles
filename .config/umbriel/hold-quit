@@ -1,0 +1,955 @@
+#!/usr/bin/env python3
+"""Require holding Mod+Q before closing the focused Umbriel window.
+
+Coordinates press/release IPC over a user-local Unix socket, tracks live
+Umbriel window/output state, owns the hold state machine, and pairs with the
+window-centered overlay.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import contextlib
+import dataclasses
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Callable, Literal, Protocol
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from hold_quit_overlay import OutputRect, WindowTarget
+
+DEFAULT_DELAY_MS = 800
+MAX_DELAY_MS = 10_000
+EARLY_RELEASE_TTL_MS = 1000
+MAX_EARLY_RELEASES = 16
+MAX_SEEN_REQ_IDS = 64
+QUICK_TAP_HINT_THRESHOLD_MS = 180
+DAEMON_CONNECT_TIMEOUT_MS = 800
+STREAM_RECONNECT_MS = 500
+MAX_IPC_BYTES = 4096
+
+Phase = Literal["idle", "holding", "fired", "early_release"]
+
+
+@dataclasses.dataclass(frozen=True)
+class HoldSnapshot:
+    phase: Phase = "idle"
+    token: int = 0
+    at_ms: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class StartHoldAction:
+    token: int
+    delay_ms: int
+
+
+@dataclasses.dataclass(frozen=True)
+class EarlyCancelHintAction:
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+class CancelHoldAction:
+    keep_hint: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class FireCloseAction:
+    token: int
+
+
+@dataclasses.dataclass(frozen=True)
+class NoOpAction:
+    pass
+
+
+HoldAction = (
+    StartHoldAction
+    | EarlyCancelHintAction
+    | CancelHoldAction
+    | FireCloseAction
+    | NoOpAction
+)
+
+
+class HoldMachine:
+    """Hold state machine with counted early-release cancellation for fast taps."""
+
+    def __init__(self) -> None:
+        self._state = HoldSnapshot()
+        self._early_releases: deque[int] = deque(maxlen=MAX_EARLY_RELEASES)
+        self._next_token = 1
+
+    @property
+    def state(self) -> HoldSnapshot:
+        return self._state
+
+    def _prune_early_releases(self, now_ms: int) -> None:
+        while self._early_releases and (now_ms - self._early_releases[0]) > EARLY_RELEASE_TTL_MS:
+            self._early_releases.popleft()
+        if self._state.phase == "early_release" and not self._early_releases:
+            self._state = HoldSnapshot(phase="idle", at_ms=now_ms)
+
+    def record_early_releases(self, timestamps_ms: list[int], now_ms: int) -> None:
+        self._prune_early_releases(now_ms)
+        for ts in sorted(timestamps_ms):
+            if 0 <= (now_ms - ts) <= EARLY_RELEASE_TTL_MS:
+                self._early_releases.append(ts)
+        if self._state.phase == "idle" and self._early_releases:
+            self._state = HoldSnapshot(phase="early_release", at_ms=self._early_releases[-1])
+
+    def on_press(self, now_ms: int, delay_ms: int) -> HoldAction:
+        clamped_delay = max(0, min(MAX_DELAY_MS, delay_ms))
+        self._prune_early_releases(now_ms)
+        if self._early_releases:
+            self._early_releases.popleft()
+            next_phase: Phase = "early_release" if self._early_releases else "idle"
+            self._state = HoldSnapshot(phase=next_phase, at_ms=now_ms)
+            return EarlyCancelHintAction()
+
+        token = self._next_token
+        self._next_token += 1
+        self._state = HoldSnapshot(phase="holding", token=token, at_ms=now_ms)
+        return StartHoldAction(token=token, delay_ms=clamped_delay)
+
+    def on_release(self, now_ms: int) -> HoldAction:
+        self._prune_early_releases(now_ms)
+        if self._state.phase == "holding":
+            held_ms = now_ms - self._state.at_ms
+            self._state = HoldSnapshot(phase="idle", at_ms=now_ms)
+            return CancelHoldAction(keep_hint=held_ms < QUICK_TAP_HINT_THRESHOLD_MS)
+        if self._state.phase == "fired":
+            next_phase: Phase = "early_release" if self._early_releases else "idle"
+            self._state = HoldSnapshot(phase=next_phase, at_ms=now_ms)
+            return NoOpAction()
+        self._early_releases.append(now_ms)
+        self._state = HoldSnapshot(phase="early_release", at_ms=now_ms)
+        return NoOpAction()
+
+    def on_timeout(self, token: int, now_ms: int) -> HoldAction:
+        if self._state.phase != "holding" or self._state.token != token:
+            return NoOpAction()
+        self._state = HoldSnapshot(phase="fired", token=token, at_ms=now_ms)
+        return FireCloseAction(token=token)
+
+    def on_focus_lost(self, token: int, now_ms: int) -> bool:
+        if self._state.phase != "holding" or self._state.token != token:
+            return False
+        self._state = HoldSnapshot(phase="fired", token=token, at_ms=now_ms)
+        return True
+
+    def on_no_window(self, token: int, now_ms: int) -> None:
+        if self._state.phase == "holding" and self._state.token == token:
+            self._state = HoldSnapshot(phase="fired", token=token, at_ms=now_ms)
+
+
+class Compositor(Protocol):
+    def focused_window(self, *, fresh: bool = False) -> WindowTarget | None: ...
+    def output_for(self, output_name: str) -> OutputRect | None: ...
+    def close_window(self, window_id: str) -> None: ...
+
+
+class Overlay(Protocol):
+    def start_hold(
+        self,
+        window: WindowTarget,
+        output: OutputRect | None,
+        delay_ms: int,
+        start_ns: int,
+        on_complete: Callable[[], None],
+    ) -> None: ...
+    def reposition(self, window: WindowTarget, output: OutputRect | None) -> None: ...
+    def show_hint(self, window: WindowTarget, output: OutputRect | None) -> None: ...
+    def cancel_hold(self, *, keep_hint: bool) -> None: ...
+    def hide(self) -> None: ...
+
+
+def now_ms() -> int:
+    return time.monotonic_ns() // 1_000_000
+
+
+def ipc_paths() -> tuple[Path, Path, Path]:
+    runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+    return (
+        runtime_dir / "umbriel-hold-quit.daemon.lock",
+        runtime_dir / "umbriel-hold-quit.sock",
+        runtime_dir / "umbriel-hold-quit.early-release",
+    )
+
+
+def _as_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_windows_event(event: dict[str, object]) -> tuple[dict[str, WindowTarget], str | None]:
+    windows: dict[str, WindowTarget] = {}
+    focused_id: str | None = None
+    data = event.get("data")
+    if not isinstance(data, list):
+        return windows, focused_id
+    for item in data:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        wid = str(item["id"])
+        windows[wid] = WindowTarget(
+            window_id=wid,
+            app_id=str(item.get("app_id") or ""),
+            title=str(item.get("title") or ""),
+            output=str(item.get("output") or ""),
+            x=_as_int(item.get("x")),
+            y=_as_int(item.get("y")),
+            w=_as_int(item.get("w")),
+            h=_as_int(item.get("h")),
+        )
+        if item.get("focused"):
+            focused_id = wid
+    return windows, focused_id
+
+
+def _parse_outputs_event(event: dict[str, object]) -> dict[str, OutputRect]:
+    outputs: dict[str, OutputRect] = {}
+    data = event.get("data")
+    if not isinstance(data, list):
+        return outputs
+    for item in data:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        pos = item.get("position")
+        size = item.get("logical_size")
+        if not isinstance(pos, dict) or not isinstance(size, dict):
+            continue
+        name = str(item["name"])
+        outputs[name] = OutputRect(
+            name=name,
+            pos_x=_as_int(pos.get("x")),
+            pos_y=_as_int(pos.get("y")),
+            width=_as_int(size.get("width")),
+            height=_as_int(size.get("height")),
+        )
+    return outputs
+
+
+def _umbriel_first_event(topic: str, timeout_s: float = 0.5) -> dict[str, object] | None:
+    try:
+        proc = subprocess.Popen(
+            ["umbriel", "subscribe", topic],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError:
+        return None
+
+    try:
+        if proc.stdout is None:
+            return None
+        ready, _, _ = select.select([proc.stdout], [], [], timeout_s)
+        if not ready:
+            return None
+        line = proc.stdout.readline()
+    finally:
+        proc.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+
+    if not line:
+        return None
+    try:
+        parsed = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+class _TopicStream:
+    """Non-blocking GLib watcher for one `umbriel subscribe <topic>` stream."""
+
+    def __init__(
+        self,
+        topic: str,
+        glib_module: object,
+        on_event: Callable[[dict[str, object]], None],
+    ) -> None:
+        self._topic = topic
+        self._GLib = glib_module
+        self._on_event = on_event
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._watch_id: int = 0
+        self._reconnect_id: int = 0
+        self._buf = bytearray()
+        self._has_event = False
+        self._closed = False
+
+    @property
+    def is_live(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None and self._has_event
+
+    def start(self) -> None:
+        if self._closed or self._proc is not None:
+            return
+        try:
+            proc = subprocess.Popen(
+                ["umbriel", "subscribe", self._topic],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            self._schedule_reconnect()
+            return
+        if proc.stdout is None:
+            proc.terminate()
+            self._schedule_reconnect()
+            return
+
+        os.set_blocking(proc.stdout.fileno(), False)
+        self._proc = proc
+        self._buf.clear()
+        self._has_event = False
+        cond = self._GLib.IO_IN | self._GLib.IO_HUP | self._GLib.IO_ERR
+        self._watch_id = self._GLib.io_add_watch(
+            proc.stdout.fileno(),
+            cond,
+            self._on_readable,
+        )
+
+    def drain_pending(self) -> None:
+        if self._proc is None or self._proc.stdout is None:
+            return
+        self._read_available(self._proc.stdout.fileno())
+
+    def _read_available(self, fd: int) -> bool:
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            self._buf.extend(chunk)
+            while True:
+                nl = self._buf.find(b"\n")
+                if nl < 0:
+                    break
+                raw = bytes(self._buf[:nl])
+                del self._buf[: nl + 1]
+                if not raw:
+                    continue
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(parsed, dict):
+                    self._has_event = True
+                    self._on_event(parsed)
+
+    def _on_readable(self, fd: int, _cond: int) -> bool:
+        if self._closed:
+            self._watch_id = 0
+            return False
+        alive = self._read_available(fd)
+        if not alive:
+            self._watch_id = 0
+            self._drop_proc()
+            self._schedule_reconnect()
+            return False
+        return True
+
+    def _drop_proc(self) -> None:
+        self._has_event = False
+        if self._proc is not None:
+            with contextlib.suppress(OSError):
+                if self._proc.stdout is not None:
+                    self._proc.stdout.close()
+            self._proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self._proc.wait(timeout=0.5)
+            self._proc = None
+
+    def _schedule_reconnect(self) -> None:
+        if self._closed or self._reconnect_id:
+            return
+
+        def _retry() -> bool:
+            self._reconnect_id = 0
+            self.start()
+            return False
+
+        self._reconnect_id = self._GLib.timeout_add(STREAM_RECONNECT_MS, _retry)
+
+    def stop(self) -> None:
+        self._closed = True
+        if self._reconnect_id:
+            self._GLib.source_remove(self._reconnect_id)
+            self._reconnect_id = 0
+        if self._watch_id:
+            with contextlib.suppress(Exception):
+                self._GLib.source_remove(self._watch_id)
+            self._watch_id = 0
+        self._drop_proc()
+
+
+class UmbrielClient:
+    """Tracks live Umbriel window/output state with one-shot fallback."""
+
+    def __init__(self) -> None:
+        self._windows: dict[str, WindowTarget] = {}
+        self._focused_id: str | None = None
+        self._outputs: dict[str, OutputRect] = {}
+        self._win_stream: _TopicStream | None = None
+        self._out_stream: _TopicStream | None = None
+        self._on_update: Callable[[], None] | None = None
+
+    def start_watching(self, glib_module: object, on_update: Callable[[], None]) -> None:
+        self._on_update = on_update
+        self._win_stream = _TopicStream("windows", glib_module, self._on_windows_event)
+        self._out_stream = _TopicStream("outputs", glib_module, self._on_outputs_event)
+        self._win_stream.start()
+        self._out_stream.start()
+
+    def stop_watching(self) -> None:
+        if self._win_stream is not None:
+            self._win_stream.stop()
+            self._win_stream = None
+        if self._out_stream is not None:
+            self._out_stream.stop()
+            self._out_stream = None
+
+    def _on_windows_event(self, event: dict[str, object]) -> None:
+        self._windows, self._focused_id = _parse_windows_event(event)
+        if self._on_update is not None:
+            self._on_update()
+
+    def _on_outputs_event(self, event: dict[str, object]) -> None:
+        self._outputs = _parse_outputs_event(event)
+        if self._on_update is not None:
+            self._on_update()
+
+    def focused_window(self, *, fresh: bool = False) -> WindowTarget | None:
+        if not fresh and self._win_stream is not None and self._win_stream.is_live:
+            self._win_stream.drain_pending()
+            if self._win_stream.is_live:
+                return self._windows.get(self._focused_id) if self._focused_id else None
+
+        event = _umbriel_first_event("windows")
+        if event is None:
+            return None
+        windows, focused_id = _parse_windows_event(event)
+        return windows.get(focused_id) if focused_id else None
+
+    def output_for(self, output_name: str) -> OutputRect | None:
+        if not output_name:
+            return None
+        if self._out_stream is not None and self._out_stream.is_live:
+            self._out_stream.drain_pending()
+            if self._out_stream.is_live:
+                return self._outputs.get(output_name)
+
+        event = _umbriel_first_event("outputs")
+        if event is None:
+            return None
+        return _parse_outputs_event(event).get(output_name)
+
+    def close_window(self, window_id: str) -> None:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.Popen(
+                ["umbriel", "msg", "window-close", window_id],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+
+class HeadlessOverlay:
+    """Fallback timer-only overlay when Wayland/GTK is unavailable."""
+
+    def __init__(self, glib_module: object) -> None:
+        self._GLib = glib_module
+        self._timer_id: int = 0
+        self._hold_gen: int = 0
+
+    def start_hold(
+        self,
+        window: WindowTarget,
+        output: OutputRect | None,
+        delay_ms: int,
+        start_ns: int,
+        on_complete: Callable[[], None],
+    ) -> None:
+        self.hide()
+        gen = self._hold_gen
+
+        def _fire() -> bool:
+            self._timer_id = 0
+            if gen == self._hold_gen:
+                on_complete()
+            return False
+
+        remaining_ms = max(1, delay_ms - (time.monotonic_ns() - start_ns) // 1_000_000)
+        self._timer_id = self._GLib.timeout_add(remaining_ms, _fire)
+
+    def reposition(self, window: WindowTarget, output: OutputRect | None) -> None:
+        return None
+
+    def show_hint(self, window: WindowTarget, output: OutputRect | None) -> None:
+        return None
+
+    def cancel_hold(self, *, keep_hint: bool) -> None:
+        self.hide()
+
+    def hide(self) -> None:
+        self._hold_gen += 1
+        if self._timer_id:
+            self._GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+
+
+def _record_cold_early_release(early_path: Path) -> None:
+    early_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(early_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, f"{now_ms()}\n".encode("ascii"))
+    finally:
+        os.close(fd)
+
+
+def _consume_cold_early_releases(early_path: Path) -> list[int]:
+    if not early_path.exists():
+        return []
+    tmp_path = early_path.with_name(f".{early_path.name}.{os.getpid()}.tmp")
+    try:
+        os.replace(early_path, tmp_path)
+    except OSError:
+        return []
+    timestamps: list[int] = []
+    try:
+        for line in tmp_path.read_text(encoding="utf-8").splitlines():
+            with contextlib.suppress(ValueError):
+                timestamps.append(int(line.strip()))
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+    return timestamps
+
+
+class HoldCoordinator:
+    """Connects `HoldMachine` decisions to the compositor and overlay."""
+
+    def __init__(
+        self,
+        compositor: Compositor,
+        overlay: Overlay,
+        early_release_path: Path | None = None,
+    ) -> None:
+        self._compositor = compositor
+        self._overlay = overlay
+        self._early_release_path = early_release_path
+        self._machine = HoldMachine()
+        self._seen_req_ids: deque[str] = deque(maxlen=MAX_SEEN_REQ_IDS)
+        self._active_token: int = 0
+        self._active_target_id: str = ""
+        self._ingest_cold_releases()
+
+    @property
+    def phase(self) -> Phase:
+        return self._machine.state.phase
+
+    def _ingest_cold_releases(self) -> None:
+        if self._early_release_path is None:
+            return
+        timestamps = _consume_cold_early_releases(self._early_release_path)
+        if timestamps:
+            self._machine.record_early_releases(timestamps, now_ms())
+
+    def on_compositor_update(self) -> None:
+        if self._machine.state.phase != "holding" or not self._active_target_id:
+            return
+        current = self._compositor.focused_window()
+        if current is None or current.window_id != self._active_target_id:
+            if self._machine.on_focus_lost(self._active_token, now_ms()):
+                self._active_target_id = ""
+                self._overlay.hide()
+            return
+        output = self._compositor.output_for(current.output)
+        self._overlay.reposition(current, output)
+
+    def dispatch(self, message: dict[str, object]) -> dict[str, object]:
+        cmd = message.get("cmd")
+        if cmd == "press":
+            raw_delay = message.get("delay_ms", DEFAULT_DELAY_MS)
+            if (
+                isinstance(raw_delay, bool)
+                or not isinstance(raw_delay, (int, float))
+                or not math.isfinite(raw_delay)
+            ):
+                return {"ok": False, "error": "invalid delay_ms"}
+            req_id = message.get("req_id")
+            if isinstance(req_id, str) and req_id:
+                if req_id in self._seen_req_ids:
+                    return {"ok": True, "phase": self.phase, "duplicate": True}
+                self._seen_req_ids.append(req_id)
+            self._handle_press(int(raw_delay))
+            return {"ok": True, "phase": self.phase}
+        if cmd == "release":
+            self._handle_release()
+            return {"ok": True, "phase": self.phase}
+        if cmd == "status":
+            self._ingest_cold_releases()
+            return {"ok": True, "phase": self.phase}
+        return {"ok": False, "error": "unknown command"}
+
+    def _handle_press(self, delay_ms: int) -> None:
+        self._ingest_cold_releases()
+        start_ns = time.monotonic_ns()
+        start_ms = start_ns // 1_000_000
+        action = self._machine.on_press(start_ms, delay_ms)
+
+        if isinstance(action, EarlyCancelHintAction):
+            self._active_target_id = ""
+            target = self._compositor.focused_window()
+            if target is not None:
+                output = self._compositor.output_for(target.output)
+                self._overlay.show_hint(target, output)
+            return
+
+        if not isinstance(action, StartHoldAction):
+            return
+
+        target = self._compositor.focused_window()
+        if target is None:
+            self._active_target_id = ""
+            self._machine.on_no_window(action.token, now_ms())
+            self._overlay.hide()
+            return
+
+        if action.delay_ms <= 0:
+            fire = self._machine.on_timeout(action.token, now_ms())
+            if isinstance(fire, FireCloseAction):
+                self._active_target_id = ""
+                self._overlay.hide()
+                self._compositor.close_window(target.window_id)
+            return
+
+        output = self._compositor.output_for(target.output)
+        token = action.token
+        target_id = target.window_id
+        self._active_token = token
+        self._active_target_id = target_id
+
+        def on_complete() -> None:
+            fire = self._machine.on_timeout(token, now_ms())
+            if not isinstance(fire, FireCloseAction):
+                return
+            self._active_target_id = ""
+            current = self._compositor.focused_window(fresh=True)
+            self._overlay.hide()
+            if current is not None and current.window_id == target_id:
+                self._compositor.close_window(target_id)
+
+        self._overlay.start_hold(target, output, action.delay_ms, start_ns, on_complete)
+
+    def _handle_release(self) -> None:
+        self._ingest_cold_releases()
+        action = self._machine.on_release(now_ms())
+        if isinstance(action, CancelHoldAction):
+            self._active_target_id = ""
+            self._overlay.cancel_hold(keep_hint=action.keep_hint)
+
+
+def _bind_unix_socket(sock_path: Path) -> socket.socket:
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileNotFoundError):
+        sock_path.unlink()
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(str(sock_path))
+    finally:
+        os.umask(old_umask)
+    srv.listen(16)
+    srv.setblocking(False)
+    return srv
+
+
+def _serve_client(conn: socket.socket, coordinator: HoldCoordinator) -> None:
+    try:
+        conn.settimeout(0.03)
+        chunks: list[bytes] = []
+        total = 0
+        while total < MAX_IPC_BYTES:
+            chunk = conn.recv(MAX_IPC_BYTES - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if b"\n" in chunk:
+                break
+        raw = b"".join(chunks).split(b"\n", 1)[0]
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            reply: dict[str, object] = {"ok": False, "error": "invalid json"}
+        else:
+            if isinstance(payload, dict):
+                try:
+                    reply = coordinator.dispatch(payload)
+                except Exception as exc:
+                    print(f"hold-quit dispatch error: {exc}", file=sys.stderr)
+                    reply = {"ok": False, "error": "internal error"}
+            else:
+                reply = {"ok": False, "error": "expected object"}
+        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            conn.close()
+
+
+def _unlink_owned_socket(sock_path: Path, expected_ino: int) -> None:
+    with contextlib.suppress(OSError):
+        if sock_path.stat().st_ino == expected_ino:
+            sock_path.unlink()
+
+
+def _install_signal_handlers(glib_module: object, on_quit: Callable[[], None]) -> None:
+    def _handler(*_args: object) -> bool:
+        on_quit()
+        return False
+
+    try:
+        import gi
+
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+
+        GLibUnix.signal_add(glib_module.PRIORITY_DEFAULT, signal.SIGTERM, _handler)
+        GLibUnix.signal_add(glib_module.PRIORITY_DEFAULT, signal.SIGINT, _handler)
+    except Exception:
+        glib_module.unix_signal_add(glib_module.PRIORITY_DEFAULT, signal.SIGTERM, _handler)
+        glib_module.unix_signal_add(glib_module.PRIORITY_DEFAULT, signal.SIGINT, _handler)
+
+
+def run_daemon() -> int:
+    lock_path, sock_path, early_path = ipc_paths()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = lock_path.open("a+")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        return 0
+
+    compositor = UmbrielClient()
+    srv: socket.socket | None = None
+    sock_ino = -1
+    watch_id = 0
+    overlay_ref: list[Overlay] = []
+
+    def start_ipc(overlay: Overlay, glib_module: object) -> None:
+        nonlocal srv, sock_ino, watch_id
+        overlay_ref.append(overlay)
+        coordinator = HoldCoordinator(compositor, overlay, early_release_path=early_path)
+        if os.environ.get("UMBRIEL_SOCKET") or os.environ.get("WAYLAND_DISPLAY"):
+            compositor.start_watching(glib_module, coordinator.on_compositor_update)
+        srv = _bind_unix_socket(sock_path)
+        sock_ino = sock_path.stat().st_ino
+
+        def on_socket_ready(_fd: int, _cond: int) -> bool:
+            if srv is None:
+                return False
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except BlockingIOError:
+                    break
+                except OSError:
+                    return False
+                _serve_client(conn, coordinator)
+            return True
+
+        watch_id = glib_module.io_add_watch(srv.fileno(), glib_module.IO_IN, on_socket_ready)
+
+    app = None
+    GLib = None
+    if os.environ.get("WAYLAND_DISPLAY"):
+        from hold_quit_overlay import HoldOverlay, init_gtk_app
+
+        app, GLib = init_gtk_app()
+
+    if app is not None and GLib is not None:
+
+        def on_activate(gtk_app: object) -> None:
+            gtk_app.hold()  # type: ignore[attr-defined]
+            start_ipc(HoldOverlay(gtk_app), GLib)
+
+        _install_signal_handlers(GLib, app.quit)
+        app.connect("activate", on_activate)
+        runner: Callable[[], None] = lambda: app.run(None)
+    else:
+        import gi
+
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib as GLibFallback
+
+        GLib = GLibFallback
+        loop = GLib.MainLoop()
+        start_ipc(HeadlessOverlay(GLib), GLib)
+        _install_signal_handlers(GLib, loop.quit)
+        runner = loop.run
+
+    try:
+        runner()
+    finally:
+        compositor.stop_watching()
+        if watch_id and GLib is not None:
+            with contextlib.suppress(Exception):
+                GLib.source_remove(watch_id)
+        if overlay_ref:
+            overlay_ref[0].hide()
+        if srv is not None:
+            with contextlib.suppress(OSError):
+                srv.close()
+        if sock_ino >= 0:
+            _unlink_owned_socket(sock_path, sock_ino)
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            lock_file.close()
+    return 0
+
+
+def _daemon_starting_or_running(lock_path: Path) -> bool:
+    if not lock_path.exists():
+        return False
+    try:
+        age_s = time.time() - lock_path.stat().st_mtime
+    except OSError:
+        return False
+    if 0.0 <= age_s <= 1.5:
+        return True
+    try:
+        with lock_path.open("a+") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+def _try_send(sock_path: Path, payload: dict[str, object]) -> Literal["sent", "connect_failed"]:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.4)
+        try:
+            sock.connect(str(sock_path))
+        except OSError:
+            return "connect_failed"
+        try:
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        except OSError:
+            return "connect_failed"
+        # Once sendall succeeds, the daemon owns the request; never resend on reply timeout.
+        with contextlib.suppress(OSError):
+            sock.recv(256)
+        return "sent"
+    finally:
+        with contextlib.suppress(OSError):
+            sock.close()
+
+
+def _spawn_daemon(lock_path: Path) -> None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        lock_path.touch()
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "daemon"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def send_command(payload: dict[str, object], *, spawn_if_missing: bool) -> int:
+    lock_path, sock_path, early_path = ipc_paths()
+    if _try_send(sock_path, payload) == "sent":
+        return 0
+
+    if spawn_if_missing:
+        _spawn_daemon(lock_path)
+    elif not _daemon_starting_or_running(lock_path):
+        _record_cold_early_release(early_path)
+        return 0
+
+    deadline = now_ms() + DAEMON_CONNECT_TIMEOUT_MS
+    while now_ms() < deadline:
+        time.sleep(0.015)
+        if _try_send(sock_path, payload) == "sent":
+            return 0
+    if not spawn_if_missing:
+        _record_cold_early_release(early_path)
+        return 0
+    return 1
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Require holding Mod+Q before closing the focused window."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    press_parser = sub.add_parser("press")
+    press_parser.add_argument(
+        "--delay-ms",
+        type=int,
+        default=DEFAULT_DELAY_MS,
+        help="Hold duration in milliseconds before closing the focused window.",
+    )
+    sub.add_parser("release")
+    sub.add_parser("daemon")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.command == "daemon":
+        return run_daemon()
+    if args.command == "press":
+        delay_ms = max(0, min(MAX_DELAY_MS, args.delay_ms))
+        req_id = f"{os.getpid()}-{time.monotonic_ns()}"
+        return send_command(
+            {"cmd": "press", "delay_ms": delay_ms, "req_id": req_id},
+            spawn_if_missing=True,
+        )
+    return send_command({"cmd": "release"}, spawn_if_missing=False)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

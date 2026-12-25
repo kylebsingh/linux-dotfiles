@@ -1,0 +1,8 @@
+\.git
+\.gitignore
+\.stow-local-ignore
+^/README\.md$
+^/LICENSE$
+^/bootstrap\.sh$
+__pycache__
+\.pyc$

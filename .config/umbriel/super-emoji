@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Open Noctalia's emoji picker when Left Super is held alone, keeping Super tap for the launcher.
+
+Watches local evdev input devices read-only to detect a clean Left Super hold without interfering
+with Super+key or Super+mouse combos, and coordinates release suppression with Umbriel's Mod bind.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import glob
+import json
+import os
+from pathlib import Path
+import select
+import selectors
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Literal
+
+EV_KEY = 0x01
+EV_REL = 0x02
+
+KEY_LEFTMETA = 125
+KEY_RIGHTMETA = 126
+
+WHEEL_REL_CODES = frozenset({0x06, 0x08, 0x0B, 0x0C})
+IGNORED_KEY_CODES = frozenset({325, 326, 327, 328, 329, 330, 333, 334, 335})
+
+INPUT_EVENT_STRUCT = struct.Struct("@llHHi")
+INPUT_EVENT_SIZE = INPUT_EVENT_STRUCT.size
+
+DEFAULT_HOLD_MS = 400
+MAX_HOLD_MS = 5000
+DEFAULT_PANEL_ID = "local/emoji-picker:picker"
+RELEASE_GRACE_SEC = 0.35
+HELD_SUPPRESS_MAX_SEC = 15.0
+RESCAN_INTERVAL_SEC = 2.0
+PASTE_WAIT_TIMEOUT_SEC = 1.2
+PASTE_SETTLE_SEC = 0.03
+TERMINAL_APP_TOKENS = (
+    "ghostty",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "foot",
+    "konsole",
+    "gnome-terminal",
+    "xterm",
+    "urxvt",
+    "xfce4-terminal",
+    "tilix",
+    "rio",
+)
+
+Phase = Literal["idle", "arming", "fired", "cancelled"]
+Effect = Literal["clear_suppress", "fire_emoji", "release_after_fire"]
+
+
+def _eviocgbit(ev_type: int, length: int) -> int:
+    return (2 << 30) | (ord("E") << 8) | (0x20 + ev_type) | (length << 16)
+
+
+def _has_bit(buf: bytearray, bit: int) -> bool:
+    idx = bit // 8
+    return idx < len(buf) and bool(buf[idx] & (1 << (bit % 8)))
+
+
+def runtime_paths() -> tuple[Path, Path, Path]:
+    runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+    return (
+        runtime_dir / "umbriel-super-emoji.daemon.lock",
+        runtime_dir / "umbriel-super-emoji.suppress.lock",
+        runtime_dir / "umbriel-super-emoji.suppress.json",
+    )
+
+
+class HoldStateMachine:
+    """State machine distinguishing a solo Left Super hold from taps and chords."""
+
+    def __init__(self, hold_sec: float = DEFAULT_HOLD_MS / 1000.0) -> None:
+        self.hold_sec = max(0.05, min(MAX_HOLD_MS / 1000.0, hold_sec))
+        self.phase: Phase = "idle"
+        self.deadline: float | None = None
+        self._left_super_devices: set[str] = set()
+        self._other_keys_down: set[tuple[str, int]] = set()
+
+    def on_key(self, device: str, code: int, value: int, now: float) -> list[Effect]:
+        if code in IGNORED_KEY_CODES or value == 2:
+            return []
+
+        if code == KEY_LEFTMETA:
+            if value == 1:
+                return self._on_left_super_press(device, now)
+            if value == 0:
+                return self._on_left_super_release(device)
+            return []
+
+        effects: list[Effect] = []
+        if value == 1:
+            if code == KEY_RIGHTMETA and self.phase == "idle":
+                effects.append("clear_suppress")
+            self._other_keys_down.add((device, code))
+            if self.phase == "arming":
+                self.phase = "cancelled"
+                self.deadline = None
+        elif value == 0:
+            self._other_keys_down.discard((device, code))
+        return effects
+
+    def on_scroll(self) -> list[Effect]:
+        if self.phase == "arming":
+            self.phase = "cancelled"
+            self.deadline = None
+        return []
+
+    def on_tick(self, now: float) -> list[Effect]:
+        if self.phase == "arming" and self.deadline is not None and now >= self.deadline:
+            self.phase = "fired"
+            self.deadline = None
+            return ["fire_emoji"]
+        return []
+
+    def on_device_removed(self, device: str) -> list[Effect]:
+        self._other_keys_down = {k for k in self._other_keys_down if k[0] != device}
+        if device in self._left_super_devices:
+            return self._on_left_super_release(device)
+        return []
+
+    def _on_left_super_press(self, device: str, now: float) -> list[Effect]:
+        was_down = bool(self._left_super_devices)
+        self._left_super_devices.add(device)
+        if was_down:
+            return []
+        if self._other_keys_down:
+            self.phase = "cancelled"
+            self.deadline = None
+            return ["clear_suppress"]
+        self.phase = "arming"
+        self.deadline = now + self.hold_sec
+        return ["clear_suppress"]
+
+    def _on_left_super_release(self, device: str) -> list[Effect]:
+        self._left_super_devices.discard(device)
+        if self._left_super_devices:
+            return []
+        prev = self.phase
+        self.phase = "idle"
+        self.deadline = None
+        if prev == "fired":
+            return ["release_after_fire"]
+        return []
+
+
+class SuppressStore:
+    """File-locked handoff suppressing the Mod tap-on-release after a Left Super hold fires."""
+
+    def __init__(self, lock_path: Path, state_path: Path) -> None:
+        self._lock_path = lock_path
+        self._state_path = state_path
+
+    def _with_lock(self, fn):
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self._lock_path, "a+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                return fn()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _write_atomic(self, payload: dict[str, object]) -> None:
+        tmp = self._state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, self._state_path)
+
+    def _remove_unlocked(self) -> None:
+        try:
+            self._state_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def arm_held(self, now: float) -> None:
+        def op() -> None:
+            self._write_atomic({"held": True, "expires_at": now + HELD_SUPPRESS_MAX_SEC})
+
+        self._with_lock(op)
+
+    def arm_release_grace(self, now: float, grace_sec: float = RELEASE_GRACE_SEC) -> None:
+        def op() -> None:
+            if not self._state_path.exists():
+                return
+            self._write_atomic({"held": False, "expires_at": now + grace_sec})
+
+        self._with_lock(op)
+
+    def clear(self) -> None:
+        self._with_lock(self._remove_unlocked)
+
+    def consume_if_active(self, now: float) -> bool:
+        def op() -> bool:
+            try:
+                raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                return False
+            self._remove_unlocked()
+            if not isinstance(raw, dict):
+                return False
+            expires_at = raw.get("expires_at")
+            return isinstance(expires_at, (int, float)) and now <= float(expires_at)
+
+        return bool(self._with_lock(op))
+
+
+def _device_is_watchable(fd: int) -> bool:
+    try:
+        ev_bits = bytearray(8)
+        fcntl.ioctl(fd, _eviocgbit(0, 8), ev_bits)
+        if _has_bit(ev_bits, EV_KEY):
+            return True
+        if _has_bit(ev_bits, EV_REL):
+            rel_bits = bytearray(4)
+            fcntl.ioctl(fd, _eviocgbit(EV_REL, 4), rel_bits)
+            return any(_has_bit(rel_bits, code) for code in WHEEL_REL_CODES)
+    except OSError:
+        return False
+    return False
+
+
+def _session_is_locked() -> bool:
+    try:
+        proc = subprocess.run(
+            ["noctalia", "msg", "status"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        data = json.loads(proc.stdout)
+        return isinstance(data, dict) and data.get("locked") is True
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return False
+
+
+def _toggle_panel(panel_id: str) -> None:
+    try:
+        subprocess.Popen(
+            ["noctalia", "msg", "panel-toggle", panel_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def _acquire_daemon_lock(lock_path: Path, replace: bool) -> int | None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not replace:
+            os.close(fd)
+            return None
+        try:
+            pid_text = os.pread(fd, 32, 0).decode("ascii", "ignore").strip()
+            if pid_text.isdigit():
+                os.kill(int(pid_text), signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        else:
+            os.close(fd)
+            return None
+
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, f"{os.getpid()}\n".encode("ascii"), 0)
+    return fd
+
+
+class EvdevHoldDaemon:
+    """Multiplexed evdev reader driving HoldStateMachine and Noctalia panel triggers."""
+
+    def __init__(self, hold_ms: int, panel_id: str, store: SuppressStore) -> None:
+        self._machine = HoldStateMachine(hold_sec=hold_ms / 1000.0)
+        self._panel_id = panel_id
+        self._store = store
+        self._selector = selectors.DefaultSelector()
+        self._path_to_fd: dict[str, int] = {}
+        self._running = True
+
+    def stop(self) -> None:
+        self._running = False
+
+    def _scan_devices(self) -> None:
+        existing = set(glob.glob("/dev/input/event*"))
+        for gone in list(self._path_to_fd):
+            if gone not in existing:
+                self._drop_device(gone)
+
+        for path in sorted(existing):
+            if path in self._path_to_fd:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            if not _device_is_watchable(fd):
+                os.close(fd)
+                continue
+            self._path_to_fd[path] = fd
+            self._selector.register(fd, selectors.EVENT_READ, data=path)
+
+    def _drop_device(self, path: str) -> None:
+        fd = self._path_to_fd.pop(path, None)
+        if fd is not None:
+            try:
+                self._selector.unregister(fd)
+            except KeyError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._apply_effects(self._machine.on_device_removed(path), time.monotonic())
+
+    def _apply_effects(self, effects: list[Effect], now: float) -> None:
+        for effect in effects:
+            if effect == "clear_suppress":
+                self._store.clear()
+            elif effect == "fire_emoji":
+                if not _session_is_locked():
+                    self._store.arm_held(now)
+                    _toggle_panel(self._panel_id)
+            elif effect == "release_after_fire":
+                self._store.arm_release_grace(now)
+
+    def _drain_fd(self, fd: int, path: str) -> None:
+        while True:
+            try:
+                chunk = os.read(fd, INPUT_EVENT_SIZE * 64)
+            except BlockingIOError:
+                return
+            except OSError as exc:
+                if exc.errno in (errno.ENODEV, errno.EBADF, errno.EIO):
+                    self._drop_device(path)
+                return
+            if not chunk:
+                self._drop_device(path)
+                return
+
+            now = time.monotonic()
+            usable = len(chunk) - (len(chunk) % INPUT_EVENT_SIZE)
+            for offset in range(0, usable, INPUT_EVENT_SIZE):
+                _, _, ev_type, code, value = INPUT_EVENT_STRUCT.unpack_from(chunk, offset)
+                if ev_type == EV_KEY:
+                    self._apply_effects(self._machine.on_key(path, code, value, now), now)
+                elif ev_type == EV_REL and code in WHEEL_REL_CODES and value != 0:
+                    self._apply_effects(self._machine.on_scroll(), now)
+
+    def run(self) -> int:
+        self._scan_devices()
+        next_scan = time.monotonic() + RESCAN_INTERVAL_SEC
+
+        try:
+            while self._running:
+                now = time.monotonic()
+                timeout = max(0.05, next_scan - now)
+                if self._machine.deadline is not None:
+                    timeout = min(timeout, max(0.0, self._machine.deadline - now))
+
+                try:
+                    ready = self._selector.select(timeout=timeout)
+                except InterruptedError:
+                    continue
+
+                for key, _ in ready:
+                    self._drain_fd(key.fd, key.data)
+
+                now = time.monotonic()
+                self._apply_effects(self._machine.on_tick(now), now)
+
+                if now >= next_scan:
+                    self._scan_devices()
+                    next_scan = now + RESCAN_INTERVAL_SEC
+        finally:
+            self._store.clear()
+            for path in list(self._path_to_fd):
+                self._drop_device(path)
+            self._selector.close()
+        return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    daemon_lock, suppress_lock, suppress_state = runtime_paths()
+    lock_fd = _acquire_daemon_lock(daemon_lock, replace=args.replace)
+    if lock_fd is None:
+        return 0
+
+    store = SuppressStore(suppress_lock, suppress_state)
+    store.clear()
+    daemon = EvdevHoldDaemon(hold_ms=args.hold_ms, panel_id=args.panel, store=store)
+
+    def handle_signal(_signum: int, _frame: object) -> None:
+        daemon.stop()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    try:
+        return daemon.run()
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def _panel_still_blocking_focus(event: object) -> bool:
+    if not isinstance(event, dict):
+        return False
+    layers = event.get("data")
+    if not isinstance(layers, list):
+        return False
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        if layer.get("namespace") == "noctalia-panel" and layer.get("mapped") is not False:
+            return True
+        if layer.get("focused") is True and layer.get("keyboard_interactivity") == "exclusive":
+            return True
+    return False
+
+
+def _wait_for_panel_unmap(timeout_sec: float = PASTE_WAIT_TIMEOUT_SEC) -> None:
+    try:
+        proc = subprocess.Popen(
+            ["umbriel", "subscribe", "layers"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError:
+        time.sleep(0.28)
+        return
+
+    assert proc.stdout is not None
+    deadline = time.monotonic() + timeout_sec
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([proc.stdout], [], [], remaining)
+            if not ready:
+                break
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not _panel_still_blocking_focus(event):
+                break
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.SubprocessError:
+            proc.kill()
+
+
+def _focused_app_id() -> str:
+    try:
+        out = subprocess.check_output(
+            ["umbriel", "focused-window"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=0.5,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    first_col = out.split("\t", 1)[0].lstrip("* ").strip()
+    if first_col.startswith("[") and "]" in first_col:
+        first_col = first_col.split("]", 1)[1].strip()
+    return first_col.lower()
+
+
+def _paste_argv_for_app(app_id: str) -> list[str]:
+    lowered = app_id.lower()
+    if any(token in lowered for token in TERMINAL_APP_TOKENS):
+        return ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+    return ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
+
+
+def cmd_paste(_args: argparse.Namespace) -> int:
+    _wait_for_panel_unmap()
+    time.sleep(PASTE_SETTLE_SEC)
+    argv = _paste_argv_for_app(_focused_app_id())
+    try:
+        subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 1
+    return 0
+
+
+def cmd_mod_release(args: argparse.Namespace) -> int:
+    _, suppress_lock, suppress_state = runtime_paths()
+    store = SuppressStore(suppress_lock, suppress_state)
+    if store.consume_if_active(time.monotonic()):
+        return 0
+    os.execvp("noctalia", ["noctalia", "msg", "panel-toggle", args.launcher_panel])
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="super-emoji")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_daemon = sub.add_parser("daemon", help="Watch Left Super hold and toggle the emoji panel")
+    p_daemon.add_argument("--hold-ms", type=int, default=DEFAULT_HOLD_MS)
+    p_daemon.add_argument("--panel", default=DEFAULT_PANEL_ID)
+    p_daemon.add_argument("--replace", action="store_true")
+    p_daemon.set_defaults(func=cmd_daemon)
+
+    p_mod = sub.add_parser("mod-release", help="Run on Umbriel Mod release; suppresses tap after hold")
+    p_mod.add_argument("--launcher-panel", default="launcher")
+    p_mod.set_defaults(func=cmd_mod_release)
+
+    p_paste = sub.add_parser("paste", help="Wait for Noctalia panel unmap, then paste into focused window")
+    p_paste.set_defaults(func=cmd_paste)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

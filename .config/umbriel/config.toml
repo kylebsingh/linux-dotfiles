@@ -1,0 +1,145 @@
+# Umbriel config — kbridge · Noctalia + Ghostty + Zen + Zed
+# Odyssey G93SC, 5120x1440 ultrawide.
+#
+# Three columns: your main window in the middle, other windows on the left
+# and right. A side holding several windows shows one at a time as tabs, so
+# windows are always side by side and nothing goes off screen.
+#
+#   Click a tab, or scroll over a tab bar → switch which window a side shows
+#   Super + right-drag the main window's edge → make it wider / narrower
+#   Super + left-drag a window             → move it to another spot
+#   Drag a window onto a side's tab bar    → add it to that side
+#
+# Reference: https://docs.noctalia.dev/umbriel/  ·  Check: umbriel config validate
+
+# Colours come from Noctalia's wallpaper palette: Noctalia's "umbriel" theme
+# template writes noctalia.toml and keeps it in sync. Settings below win.
+[include.optional]
+files = ["noctalia.toml"]
+
+[general]
+autostart = ["noctalia", "/home/kbridge/.config/umbriel/hold-quit daemon", "/home/kbridge/.config/umbriel/super-emoji daemon"]
+show_cheatsheet = false
+# Clicking a Noctalia notification brings its window forward.
+focus_on_activate = true
+
+[output.DP-3]
+mode = "5120x1440@239.997"
+
+[input.keyboard]
+layout = "us"
+# Windows-like Caps Lock: unlock on press. Defined in /etc/xkb.
+options = "custom:caps_unlock_on_press"
+numlock_toggle = true
+
+# ── Look ─────────────────────────────────────────────────────
+
+[layout]
+mode = "master"     # main window + tabbed side columns
+gap = 12
+extent_presets = [0.333, 0.4, 0.5, 0.667]   # Super+R: main window ⅓ → 40% → ½ → ⅔
+
+[layout.master]
+position = "center"
+default_width_fraction = 0.333        # three equal columns, 1707 px each
+
+[layout.tabs]
+default_display = "tabbed"
+
+[appearance]
+prefer_no_csd = true
+border_width = 4
+corner_radius = 12
+
+# Tab bars replace title bars in this layout. (This Umbriel version can't turn
+# title bars on per layout; flip mode to "on" if you go back to "stacking".)
+[appearance.title_bar]
+mode = "off"
+height = 30
+buttons = ["minimize", "maximize", "close"]
+button_glyph = "always"
+
+[appearance.tab_bar]
+position = "bottom"
+height = 28
+font = "Noto Sans Medium 10"
+padding = 12              # space around each title inside its tab
+tab_gap = 6               # space between tabs
+gap = 8                   # space between the tabs and the window
+corner_radius = 8         # rounded, pill-like tabs
+title_align = "center"
+hide_when_single = true   # no bar under a column with one window
+
+# ── Window rules ─────────────────────────────────────────────
+
+[[window_rule]]
+match.app_id = "^dev.noctalia.Noctalia$"
+default_floating_size_px = { width = 1080, height = 920 }
+
+[[window_rule]]
+match.app_id = "^dev.noctalia.UmbrielSharePicker$"
+default_floating_size_px = { width = 800, height = 600 }
+
+# ── Keyboard shortcuts ───────────────────────────────────────
+# "Mod" is the Super (Windows) key. Super+Shift+/ shows this list on screen.
+
+[keybinds]
+# Start menu, apps
+"Mod" = "spawn /home/kbridge/.config/umbriel/super-emoji mod-release"
+"Mod+Space" = { action = "spawn noctalia msg panel-toggle launcher", repeat = false }
+"Mod+T" = { action = "spawn ghostty", repeat = false }
+"Mod+B" = { action = "spawn zen-browser", repeat = false }
+"Mod+E" = { action = "spawn zeditor", repeat = false }
+
+# Switching windows
+"Alt+Tab" = "spawn noctalia msg window-switcher hold"
+"Alt+Shift+Tab" = "spawn noctalia msg window-switcher hold reverse"
+"Mod+O" = { action = "overview-toggle", repeat = false }   # see everything
+
+# Columns and tabs
+"Mod+Left" = "window-focus-left"
+"Mod+Right" = "window-focus-right"
+"Mod+Shift+Left" = "window-swap-left"     # trade places, e.g. make a side window the main one
+"Mod+Shift+Right" = "window-swap-right"
+"Mod+Tab" = "column-focus-tab-next"        # next tab on this side
+"Mod+Shift+Tab" = "column-focus-tab-previous"
+"Mod+R" = "window-cycle-primary-extent"   # main window: ⅓ / ½ / ⅔ of the screen
+"Mod+G" = { action = "column-toggle-tabbed", repeat = false }   # this side: tabs ↔ stacked top/bottom
+
+# Window control
+"Alt+F4" = { action = "window-close", repeat = false }
+"Mod+Q" = { action = "spawn /home/kbridge/.config/umbriel/hold-quit press --delay-ms 800", release = "spawn /home/kbridge/.config/umbriel/hold-quit release", repeat = false }
+"Mod+Up" = { action = "window-toggle-maximize", repeat = false }      # fill the screen / back
+"Mod+F" = { action = "window-toggle-fullscreen", repeat = false }
+"Mod+V" = { action = "window-toggle-floating", repeat = false }       # pop out to float / back
+"Mod+Shift+Down" = "window-restore-minimized"   # bring back the last minimized window on this desktop
+"Mod+Shift+Space" = { action = "workspace-set-layout toggle master stacking", repeat = false }  # this desktop: columns ↔ overlapping
+
+# Desktops (workspaces) stack vertically: W goes up, S goes down
+"Mod+W" = "workspace-previous"
+"Mod+S" = "workspace-next"
+"Mod+Shift+W" = "window-move-to-workspace-previous"   # take the window along
+"Mod+Shift+S" = "window-move-to-workspace-next"
+
+# Noctalia panels and session
+"Mod+N" = { action = "spawn noctalia msg panel-toggle control-center", repeat = false }
+"Mod+C" = { action = "spawn noctalia msg panel-toggle local/superclipboard:history", repeat = false }   # SuperClipboard
+"Mod+Shift+Comma" ={ action = "spawn noctalia msg settings-toggle", repeat = false }
+"Mod+L" = { action = "spawn noctalia msg session lock", repeat = false }
+"Mod+Shift+E" = "session-quit"
+"Mod+Shift+Slash" = "cheatsheet-toggle"
+
+# Media keys (through Noctalia for its on-screen display)
+"XF86AudioRaiseVolume" = { action = "spawn noctalia msg volume-up", allow_when_locked = true }
+"XF86AudioLowerVolume" = { action = "spawn noctalia msg volume-down", allow_when_locked = true }
+"XF86AudioMute" = { action = "spawn noctalia msg volume-mute", allow_when_locked = true, repeat = false }
+"XF86AudioPlay" = { action = "spawn noctalia msg volume-mute", allow_when_locked = true, repeat = false }
+"XF86AudioPause" = { action = "spawn noctalia msg media toggle", allow_when_locked = true, repeat = false }
+"XF86AudioNext" = { action = "spawn noctalia msg media next", allow_when_locked = true }
+"XF86AudioPrev" = { action = "spawn noctalia msg media previous", allow_when_locked = true }
+
+# Screenshots
+"Print" = { action = "spawn noctalia msg screenshot-region", repeat = false }
+"Ctrl+Print" = { action = "spawn noctalia msg screenshot-fullscreen", repeat = false }
+"Alt+Print" = { action = "spawn noctalia msg screenshot-window", repeat = false }
+"Shift+Print" = { action = "spawn noctalia msg screenshot-annotate", repeat = false }

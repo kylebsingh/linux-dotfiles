@@ -1,0 +1,26 @@
+{
+    "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+    "logo": { "type": "none" },
+    "display": {
+        "separator": "  ",
+        "key": { "width": 16 },
+        "color": { "keys": "yellow" },
+        "size": { "binaryPrefix": "iec", "ndigits": 2 },
+        "percent": {
+            "type": 1,
+            "color": { "green": "green", "yellow": "yellow", "red": "red" }
+        }
+    },
+    "modules": [
+        "break",
+        { "type": "title",    "key": "{#31}●{#}   {#yellow} USER", "format": "{user-name}@{host-name}" },
+        { "type": "os",       "key": "{#33}●{#}   {#yellow} OS",   "format": "{name}" },
+        { "type": "kernel",   "key": "{#32}●{#}   {#yellow} KER",  "format": "{release} {arch}" },
+        { "type": "packages", "key": "{#36}●{#}   {#yellow} PKG" },
+        { "type": "terminal", "key": "{#34}●{#}   {#yellow}󰞷 TERM" },
+        { "type": "uptime",   "key": "{#35}●{#}   {#yellow}󰅐 UP" },
+        { "type": "memory",   "key": "{#37}●{#}   {#yellow}󰍛 RAM" },
+        { "type": "disk",     "key": "{#90}●{#}   {#yellow}󰋊 SSD", "folders": "/", "format": "{size-used} / {size-total} ({size-percentage})" },
+        "break"
+    ]
+}
