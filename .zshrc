@@ -43,20 +43,6 @@ zinit light-mode for \
     zdharma-continuum/zinit-annex-rust
 
 # --- Functions ---
-_LAST_CTRL_C=-10
-TRAPINT() {
-    if zle; then
-        if (( SECONDS - _LAST_CTRL_C <= 2 )); then
-            _LAST_CTRL_C=-10
-            return $(( 128 + $1 ))
-        fi
-        _LAST_CTRL_C=$SECONDS
-        zle -M "Press Ctrl+C again to cancel (Ctrl+Shift+C to copy)"
-        return 0
-    fi
-    return $(( 128 + $1 ))
-}
-
 open() {
     local target="${1:-.}"
     if [[ ! -e "$target" ]]; then

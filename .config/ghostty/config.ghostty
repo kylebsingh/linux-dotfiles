@@ -21,5 +21,6 @@ window-padding-balance = true
 cursor-style = bar
 cursor-style-blink = false
 
-# Copy on Ctrl+C when text is selected; otherwise send Ctrl+C normally
-keybind = performable:ctrl+c=copy_to_clipboard
+# Ctrl+C copies; Ctrl+Shift+C sends interrupt (SIGINT)
+keybind = ctrl+c=copy_to_clipboard
+keybind = ctrl+shift+c=text:\x03
