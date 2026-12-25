@@ -1,5 +1,6 @@
 "$schema" = "https://starship.rs/config-schema.json"
 
+# ── Layout ──────────────────────────────────────────────────
 add_newline = true
 palette = "flynt_dark"
 
@@ -21,24 +22,26 @@ $time\
 $line_break\
 $character"""
 
-[palettes.flynt_dark]
-tx = "#F5EDD8"
-tx2 = "#D8CEBC"
-tx3 = "#A89A88"
-tx4 = "#79685A"
-tx5 = "#584F45"
-clay = "#D69771"
-amber = "#DFC168"
-moss = "#B8CD7A"
-fern = "#91C87E"
-teal = "#7EC8C2"
-delft = "#7AA6CD"
-iris = "#9175D1"
-ember = "#DF7168"
-
 [fill]
 symbol = " "
 
+# ── Palette (Flynt Dark) ────────────────────────────────────
+[palettes.flynt_dark]
+tx    = "#F5EDD8"
+tx2   = "#D8CEBC"
+tx3   = "#A89A88"
+tx4   = "#79685A"
+tx5   = "#584F45"
+clay  = "#D69771"
+amber = "#DFC168"
+moss  = "#B8CD7A"
+fern  = "#91C87E"
+teal  = "#7EC8C2"
+delft = "#7AA6CD"
+iris  = "#9175D1"
+ember = "#DF7168"
+
+# ── Left Context ────────────────────────────────────────────
 [username]
 show_always = true
 style_user = "tx"
@@ -77,6 +80,7 @@ staged = "+"
 renamed = "»"
 deleted = "✘"
 
+# ── Right Metadata (Runtimes, Duration, Time) ───────────────
 [bun]
 symbol = " "
 style = "clay"
@@ -118,6 +122,7 @@ time_format = "%H:%M"
 style = "tx4"
 format = "[󰥔 $time]($style)"
 
+# ── Prompt Character ────────────────────────────────────────
 [character]
 success_symbol = "[›](amber)"
 error_symbol = "[›](ember)"

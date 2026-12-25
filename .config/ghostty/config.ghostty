@@ -1,26 +1,24 @@
-# Shell
+# ── Shell ───────────────────────────────────────────────────
 command = /usr/bin/zsh
 
-# Theme (Flynt Dark; switch to `dark:flynt-dark,light:flynt-light` for auto)
+# ── Theme & Appearance ──────────────────────────────────────
+# Flynt Dark; switch to `dark:flynt-dark,light:flynt-light` for auto
 theme = flynt-dark
-
-# Background
 background-opacity = 0.90
 background-blur = true
 
-# Font
+# ── Font ────────────────────────────────────────────────────
 font-family = MesloLGS Nerd Font
 font-size = 10
 
-# Window
+# ── Window & Cursor ─────────────────────────────────────────
 window-padding-x = 14
 window-padding-y = 12
 window-padding-balance = true
-
-# Cursor
 cursor-style = bar
 cursor-style-blink = false
 
+# ── Keybinds ────────────────────────────────────────────────
 # Ctrl+C/V copy & paste; Ctrl+Shift+C/V send raw SIGINT (\x03) / Ctrl+V (\x16)
 keybind = ctrl+c=copy_to_clipboard
 keybind = ctrl+shift+c=text:\x03
