@@ -21,6 +21,8 @@ window-padding-balance = true
 cursor-style = bar
 cursor-style-blink = false
 
-# Ctrl+C copies; Ctrl+Shift+C sends interrupt (SIGINT)
+# Ctrl+C/V copy & paste; Ctrl+Shift+C/V send raw SIGINT (\x03) / Ctrl+V (\x16)
 keybind = ctrl+c=copy_to_clipboard
 keybind = ctrl+shift+c=text:\x03
+keybind = ctrl+v=paste_from_clipboard
+keybind = ctrl+shift+v=text:\x16
