@@ -43,6 +43,14 @@ zinit light-mode for \
     zdharma-continuum/zinit-annex-rust
 
 # --- Functions ---
+TRAPINT() {
+    if zle && [[ -z "$BUFFER" ]]; then
+        zle -M "Use Ctrl+Shift+C to copy (Ctrl+C sends SIGINT)"
+        return 0
+    fi
+    return $(( 128 + $1 ))
+}
+
 open() {
     local target="${1:-.}"
     if [[ ! -e "$target" ]]; then
