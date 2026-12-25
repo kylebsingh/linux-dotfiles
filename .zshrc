@@ -43,11 +43,11 @@ zinit light-mode for \
     zdharma-continuum/zinit-annex-rust
 
 # --- Functions ---
-_LAST_CTRL_C=0
+_LAST_CTRL_C=-10
 TRAPINT() {
     if zle; then
         if (( SECONDS - _LAST_CTRL_C <= 2 )); then
-            _LAST_CTRL_C=0
+            _LAST_CTRL_C=-10
             return $(( 128 + $1 ))
         fi
         _LAST_CTRL_C=$SECONDS
