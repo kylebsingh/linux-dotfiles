@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="https://github.com/kylebsingh/dotfiles.git"
-DEFAULT_DIR="$HOME/Workspace/dotfiles"
+REPO_URL="https://github.com/kylebsingh/linux-dotfiles.git"
+DEFAULT_DIR="$HOME/Workspace/linux-dotfiles"
 BACKUP_ROOT="$HOME/.dotfiles-backup/$(date +%Y%m%d-%H%M%S)"
 BACKUP_CREATED=false
 

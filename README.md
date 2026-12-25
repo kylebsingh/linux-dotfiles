@@ -1,4 +1,4 @@
-# dotfiles
+# linux-dotfiles
 
 Personal shell, terminal, and desktop configuration files (CachyOS / Arch Linux) styled with the [Flynt](https://flynt-theme.github.io/flynt/) palette.
 
@@ -13,14 +13,14 @@ Personal shell, terminal, and desktop configuration files (CachyOS / Arch Linux)
 ## One-command install
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/kylebsingh/dotfiles/main/bootstrap.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/kylebsingh/linux-dotfiles/main/bootstrap.sh)
 ```
 
 Read [`bootstrap.sh`](bootstrap.sh) before running it. It is safe to re-run and:
 
 1. **Backs up** any existing config it replaces to `~/.dotfiles-backup/<timestamp>/` (nothing is deleted).
 2. **Installs tools** via `pacman` (Arch/CachyOS), `dnf` (Fedora), or `apt` (Ubuntu/Debian).
-3. **Clones** this repo to `~/Workspace/dotfiles` and symlinks the shell/terminal configs.
+3. **Clones** this repo to `~/Workspace/linux-dotfiles` and symlinks the shell/terminal configs.
 4. **Conditionally links** `.config/umbriel/` only if `umbriel` or `noctalia` is installed on the machine.
 5. **Prompts** for Git `user.name` / `user.email` if not already set (never committed to this repo) and switches your login shell to `zsh`.
 
@@ -37,8 +37,8 @@ Read [`bootstrap.sh`](bootstrap.sh) before running it. It is safe to re-run and:
 ## Manual install with GNU Stow
 
 ```bash
-git clone https://github.com/kylebsingh/dotfiles.git ~/Workspace/dotfiles
-cd ~/Workspace/dotfiles
+git clone https://github.com/kylebsingh/linux-dotfiles.git ~/Workspace/linux-dotfiles
+cd ~/Workspace/linux-dotfiles
 stow .
 ```
 
