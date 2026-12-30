@@ -3,12 +3,12 @@ export BUN_INSTALL="$HOME/.bun"
 typeset -U path
 path=("$HOME/.local/bin" "$BUN_INSTALL/bin" $path)
 
-# Flynt Dark colors for fzf & fzf-tab
+# Flynt 2.0 Dark colors for fzf & fzf-tab
 export FZF_DEFAULT_OPTS=" \
   --height=40% --layout=reverse --border=rounded --margin=0,1 \
-  --color=bg+:#262220,bg:#100E0C,spinner:#DFC168,hl:#D69771 \
-  --color=fg:#D8CEBC,header:#79685A,info:#A89A88,pointer:#DFC168 \
-  --color=marker:#B8CD7A,fg+:#F5EDD8,prompt:#DFC168,hl+:#DFC168 \
+  --color=bg+:#26231F,bg:#100E0C,spinner:#D59C3A,hl:#D57F4D \
+  --color=fg:#D8CEBC,header:#887768,info:#A89A88,pointer:#D59C3A \
+  --color=marker:#9EA651,fg+:#F5EDD8,prompt:#D59C3A,hl+:#E3B060 \
   --color=border:#322F2B,gutter:#100E0C"
 
 # ── Shell Options & History ─────────────────────────────────

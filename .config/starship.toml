@@ -25,21 +25,36 @@ $character"""
 [fill]
 symbol = " "
 
-# ── Palette (Flynt Dark) ────────────────────────────────────
+# ── Palette (Flynt 2.0 Dark) ────────────────────────────────
 [palettes.flynt_dark]
 tx    = "#F5EDD8"
 tx2   = "#D8CEBC"
 tx3   = "#A89A88"
-tx4   = "#79685A"
-tx5   = "#584F45"
-clay  = "#D69771"
-amber = "#DFC168"
-moss  = "#B8CD7A"
-fern  = "#91C87E"
-teal  = "#7EC8C2"
-delft = "#7AA6CD"
-iris  = "#9175D1"
-ember = "#DF7168"
+tx4   = "#887768"
+tx5   = "#6C6155"
+clay  = "#D57F4D"
+amber = "#D59C3A"
+moss  = "#9EA651"
+fern  = "#66AA79"
+teal  = "#50A69D"
+delft = "#5B9AC2"
+iris  = "#8D89CE"
+ember = "#DB5A49"
+
+[palettes.flynt_light]
+tx    = "#1A1512"
+tx2   = "#3D3228"
+tx3   = "#6A5C4C"
+tx4   = "#7F705F"
+tx5   = "#948877"
+clay  = "#9D4C14"
+amber = "#8B5F05"
+moss  = "#636912"
+fern  = "#2C7043"
+teal  = "#056C65"
+delft = "#236489"
+iris  = "#595396"
+ember = "#A7281B"
 
 # ── Left Context ────────────────────────────────────────────
 [username]
